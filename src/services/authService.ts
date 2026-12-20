@@ -1,5 +1,5 @@
 import { AuthError, type User } from '@supabase/supabase-js';
-import { hasSupabaseAnonKey, supabase } from '../lib/supabase';
+import { hasSupabaseAnonKey, supabase, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 
 export type OAuthProvider = 'google' | 'github';
 
@@ -263,6 +263,17 @@ function mapSupabaseError(err: unknown, fallbackMessage: string): AuthServiceErr
     }
 
     if (
+      lower.includes('unsupported provider') ||
+      lower.includes('provider is not enabled') ||
+      errorCode === 'provider_disabled'
+    ) {
+      return new AuthServiceError(
+        'config-error',
+        'This social sign-in provider is currently disabled in Supabase. Open Supabase Dashboard → Authentication → Providers to enable it and add your OAuth Client ID & Secret.'
+      );
+    }
+
+    if (
       errorCode === 'invalid_credentials' ||
       lower.includes('invalid login credentials') ||
       lower.includes('invalid email or password') ||
@@ -293,9 +304,36 @@ const DEFAULT_PUBLIC_CONFIG: PublicAuthConfig = {
   disableSignup: false,
 };
 
+async function fetchSupabaseAuthSettings(): Promise<{
+  external?: Record<string, boolean>;
+  disable_signup?: boolean;
+  mailer_autoconfirm?: boolean;
+} | null> {
+  if (!supabaseUrl || !supabaseAnonKey) return null;
+  try {
+    const res = await fetch(`${supabaseUrl}/auth/v1/settings`, {
+      headers: { apikey: supabaseAnonKey },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      external?: Record<string, boolean>;
+      disable_signup?: boolean;
+      mailer_autoconfirm?: boolean;
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const authService = {
   async getAuthConfig(): Promise<PublicAuthConfig> {
-    return DEFAULT_PUBLIC_CONFIG;
+    const settings = await fetchSupabaseAuthSettings();
+    if (!settings) return DEFAULT_PUBLIC_CONFIG;
+    return {
+      ...DEFAULT_PUBLIC_CONFIG,
+      requireEmailVerification: !settings.mailer_autoconfirm,
+      disableSignup: Boolean(settings.disable_signup),
+    };
   },
 
   async signUp({ fullName, email, password }: SignUpInput): Promise<SignUpResult> {
@@ -434,11 +472,22 @@ export const authService = {
   async signInWithOAuth(provider: OAuthProvider): Promise<void> {
     ensureOnline();
     const client = getSupabaseClient();
+    const providerLabel = provider === 'google' ? 'Google' : 'GitHub';
 
     if (typeof window !== 'undefined' && window.self !== window.top) {
       throw new AuthServiceError(
         'oauth-iframe-blocked',
-        `Social sign-in with ${provider === 'google' ? 'Google' : 'GitHub'} cannot open inside an embedded preview frame. Open this app in a full browser tab to continue with ${provider === 'google' ? 'Google' : 'GitHub'}.`
+        `Social sign-in with ${providerLabel} cannot open inside an embedded preview frame. Open this app in a full browser tab to continue with ${providerLabel}.`
+      );
+    }
+
+    // Check live Supabase provider flag first so disabled providers show a clear in-app error
+    // instead of redirecting to a raw Supabase JSON error page.
+    const settings = await fetchSupabaseAuthSettings();
+    if (settings?.external && settings.external[provider] === false) {
+      throw new AuthServiceError(
+        'config-error',
+        `${providerLabel} sign-in is not enabled yet in your Supabase project. Open Supabase Dashboard → Authentication → Providers → ${providerLabel}, enable it, add your ${providerLabel} Client ID & Secret, and set Callback URL to ${supabaseUrl}/auth/v1/callback.`
       );
     }
 
@@ -450,13 +499,16 @@ export const authService = {
       provider,
       options: {
         redirectTo,
+        ...(provider === 'google'
+          ? { queryParams: { prompt: 'select_account' } }
+          : {}),
       },
     });
 
     if (error) {
       throw mapSupabaseError(
         error,
-        `Unable to continue with ${provider === 'google' ? 'Google' : 'GitHub'} right now.`
+        `Unable to continue with ${providerLabel} right now.`
       );
     }
   },
@@ -534,6 +586,12 @@ export const authService = {
       if (shouldInvalidateEphemeralSession()) {
         clearSessionPersistencePreference();
         await supabase.auth.signOut().catch(() => undefined);
+        return null;
+      }
+
+      // Await getSession() first so Supabase finishes any PKCE ?code=... OAuth callback exchange
+      const { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData.session) {
         return null;
       }
 

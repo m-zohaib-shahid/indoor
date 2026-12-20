@@ -63,6 +63,7 @@ export default function App() {
       if (user) {
         setCurrentUser(user);
         setAuthBannerError(null);
+        setScreen((prev) => (prev === 'auth' ? 'dashboard' : prev));
       } else {
         setCurrentUser((prev) => {
           if (prev) setScreen('auth');
