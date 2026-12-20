@@ -1,5 +1,5 @@
-import { InsForgeError, type UserSchema } from '@insforge/sdk';
-import { hasInsForgeAnonKey, insforge } from '../lib/insforge';
+import { AuthError, type User } from '@supabase/supabase-js';
+import { hasSupabaseAnonKey, supabase } from '../lib/supabase';
 
 export type OAuthProvider = 'google' | 'github';
 
@@ -89,13 +89,14 @@ function ensureOnline(): void {
   }
 }
 
-function ensureSignUpAnonKeyConfigured(): void {
-  if (!hasInsForgeAnonKey) {
+function getSupabaseClient() {
+  if (!supabase || !hasSupabaseAnonKey) {
     throw new AuthServiceError(
       'config-error',
-      'New account registration requires VITE_INSFORGE_ANON_KEY (your public InsForge anon_... key) in your environment variables. Add it in your deployment settings and redeploy, or sign in with Google/GitHub.'
+      'Supabase is missing VITE_SUPABASE_ANON_KEY in your environment variables. Add your project anon key to .env.local (or deployment settings) and restart the app.'
     );
   }
+  return supabase;
 }
 
 function setSessionPersistencePreference(rememberMe: boolean): void {
@@ -134,79 +135,79 @@ function shouldInvalidateEphemeralSession(): boolean {
   }
 }
 
-function toAuthUser(user: UserSchema): AuthUser {
-  const profileName =
-    user.profile && typeof user.profile.name === 'string' && user.profile.name.trim()
-      ? user.profile.name.trim()
-      : null;
-  const fallbackName = user.email.split('@')[0] || 'Navigator';
+function toAuthUser(user: User): AuthUser {
+  const email = user.email ?? '';
+  const meta =
+    user.user_metadata && typeof user.user_metadata === 'object'
+      ? (user.user_metadata as Record<string, unknown>)
+      : {};
+  const appMeta =
+    user.app_metadata && typeof user.app_metadata === 'object'
+      ? (user.app_metadata as Record<string, unknown>)
+      : {};
+
+  const rawNameCandidates = [meta.full_name, meta.name, meta.user_name];
+  const profileName = rawNameCandidates.find(
+    (val): val is string => typeof val === 'string' && val.trim().length > 0
+  );
+  const fallbackName = email.split('@')[0] || 'Navigator';
+
   const roleMeta =
-    user.metadata && typeof user.metadata.role === 'string' && user.metadata.role.trim()
-      ? user.metadata.role.trim()
-      : 'Member';
+    typeof meta.role === 'string' && meta.role.trim() ? meta.role.trim() : 'Member';
 
-  const profileRecord =
-    user.profile && typeof user.profile === 'object'
-      ? (user.profile as Record<string, unknown>)
-      : null;
-  const metaRecord =
-    user.metadata && typeof user.metadata === 'object'
-      ? (user.metadata as Record<string, unknown>)
-      : null;
-
-  const rawAvatarCandidates = [
-    profileRecord?.avatar_url,
-    profileRecord?.picture,
-    profileRecord?.avatarUrl,
-    metaRecord?.avatar_url,
-    metaRecord?.picture,
-    metaRecord?.avatarUrl,
-  ];
+  const rawAvatarCandidates = [meta.avatar_url, meta.picture, meta.avatarUrl];
   const avatarUrl = rawAvatarCandidates
     .find((val): val is string => typeof val === 'string' && /^https?:\/\//i.test(val.trim()))
     ?.trim();
 
-  const providers = Array.isArray(user.providers) ? user.providers : [];
+  const rawProvider =
+    typeof appMeta.provider === 'string' ? appMeta.provider.toLowerCase() : '';
+  const providersList = Array.isArray(appMeta.providers)
+    ? appMeta.providers.map((p) => String(p).toLowerCase())
+    : [];
+
   let provider: AuthUser['provider'] = 'email';
-  if (providers.includes('google')) {
+  if (rawProvider === 'google' || providersList.includes('google')) {
     provider = 'google';
-  } else if (providers.includes('github')) {
+  } else if (rawProvider === 'github' || providersList.includes('github')) {
     provider = 'github';
   }
 
   return {
     id: user.id,
-    name: profileName ?? fallbackName,
+    name: profileName ? profileName.trim() : fallbackName,
     role: roleMeta,
-    email: user.email,
+    email,
     avatarUrl,
     provider,
-    emailVerified: Boolean(user.emailVerified),
-    createdAt: user.createdAt,
+    emailVerified: Boolean(user.email_confirmed_at),
+    createdAt: user.created_at,
   };
 }
 
-function mapInsForgeError(err: unknown, fallbackMessage: string): AuthServiceError {
+function mapSupabaseError(err: unknown, fallbackMessage: string): AuthServiceError {
   if (err instanceof AuthServiceError) return err;
 
-  if (err instanceof InsForgeError) {
-    const msg = err.message || fallbackMessage;
+  if (err instanceof AuthError || (err && typeof err === 'object' && 'message' in err)) {
+    const authErr = err as { message?: string; status?: number; code?: string };
+    const msg = authErr.message || fallbackMessage;
     const lower = msg.toLowerCase();
-    const errorCode = String(err.error || '').toUpperCase();
+    const errorCode = String(authErr.code || '').toLowerCase();
+    const status = typeof authErr.status === 'number' ? authErr.status : undefined;
 
     if (
-      err.statusCode === 0 ||
+      status === 0 ||
       lower.includes('failed to fetch') ||
       lower.includes('network') ||
       lower.includes('timeout')
     ) {
       return new AuthServiceError(
         'network-error',
-        'Unable to reach the authentication server. Please check your connection and try again.'
+        'Unable to reach Supabase authentication. Please check your connection and try again.'
       );
     }
 
-    if (err.statusCode === 429 || errorCode.includes('RATE_LIMIT')) {
+    if (status === 429 || errorCode.includes('rate_limit') || lower.includes('too many requests')) {
       return new AuthServiceError(
         'rate-limited',
         'Too many attempts. Please wait a minute before trying again.'
@@ -214,22 +215,21 @@ function mapInsForgeError(err: unknown, fallbackMessage: string): AuthServiceErr
     }
 
     if (
-      lower.includes('not verified') ||
-      lower.includes('verify your email') ||
-      lower.includes('email verification') ||
-      errorCode.includes('EMAIL_NOT_VERIFIED')
+      errorCode === 'email_not_confirmed' ||
+      lower.includes('email not confirmed') ||
+      lower.includes('not verified')
     ) {
       return new AuthServiceError(
         'email-not-verified',
-        'Your email address has not been verified yet. Enter the 6-digit verification code sent to your inbox.'
+        'Your email address has not been verified yet. Enter the verification code sent to your inbox or confirm the email link.'
       );
     }
 
     if (
-      err.statusCode === 409 ||
-      errorCode === 'ALREADY_EXISTS' ||
-      lower.includes('already exists') ||
-      lower.includes('already registered')
+      errorCode === 'user_already_exists' ||
+      errorCode === 'email_exists' ||
+      lower.includes('already registered') ||
+      lower.includes('already exists')
     ) {
       return new AuthServiceError(
         'email-already-exists',
@@ -238,13 +238,11 @@ function mapInsForgeError(err: unknown, fallbackMessage: string): AuthServiceErr
     }
 
     if (
-      errorCode.includes('INVALID_OTP') ||
-      errorCode.includes('OTP_EXPIRED') ||
-      lower.includes('invalid verification') ||
-      lower.includes('expired verification') ||
+      errorCode === 'otp_expired' ||
+      errorCode === 'otp_disabled' ||
+      lower.includes('token has expired') ||
       lower.includes('invalid otp') ||
-      lower.includes('invalid reset') ||
-      lower.includes('expired code') ||
+      lower.includes('invalid token') ||
       lower.includes('invalid code')
     ) {
       return new AuthServiceError(
@@ -254,48 +252,29 @@ function mapInsForgeError(err: unknown, fallbackMessage: string): AuthServiceErr
     }
 
     if (
-      errorCode === 'AUTH_INVALID_CREDENTIALS' ||
-      lower.includes('no token provided') ||
-      lower.includes('invalid token') ||
-      lower.includes('anon key') ||
-      lower.includes('api key')
+      lower.includes('invalid api key') ||
+      lower.includes('apikey') ||
+      lower.includes('no api key')
     ) {
       return new AuthServiceError(
         'config-error',
-        'Account registration requires VITE_INSFORGE_ANON_KEY (your public InsForge anon_... key) in your deployment environment variables. Add it and redeploy, or sign in with Google/GitHub.'
+        'Invalid or missing VITE_SUPABASE_ANON_KEY. Double-check your public anon key from Supabase Project Settings → API.'
       );
     }
 
     if (
-      err.statusCode === 401 ||
-      errorCode === 'AUTH_UNAUTHORIZED' ||
-      errorCode === 'INVALID_CREDENTIALS' ||
-      lower.includes('invalid credentials') ||
+      errorCode === 'invalid_credentials' ||
+      lower.includes('invalid login credentials') ||
       lower.includes('invalid email or password') ||
-      lower.includes('incorrect')
+      status === 401
     ) {
       return new AuthServiceError(
         'wrong-credentials',
-        'Incorrect email or password. If you have not created a password account yet, switch to Sign Up—or if you previously used Google/GitHub, sign in with that provider or reset your password.'
+        'Incorrect email or password. If you have not created a password account yet, switch to Sign Up—or sign in with Google/GitHub if you used a social account.'
       );
-    }
-
-    if (err.statusCode === 400 || errorCode === 'INVALID_INPUT') {
-      return new AuthServiceError('validation-error', msg);
     }
 
     return new AuthServiceError('validation-error', msg);
-  }
-
-  if (err instanceof Error) {
-    const lower = err.message.toLowerCase();
-    if (lower.includes('fetch') || lower.includes('network')) {
-      return new AuthServiceError(
-        'network-error',
-        'Unable to reach the authentication server. Please try again.'
-      );
-    }
-    return new AuthServiceError('validation-error', err.message || fallbackMessage);
   }
 
   return new AuthServiceError('validation-error', fallbackMessage);
@@ -314,76 +293,56 @@ const DEFAULT_PUBLIC_CONFIG: PublicAuthConfig = {
   disableSignup: false,
 };
 
-let cachedPublicConfig: PublicAuthConfig = DEFAULT_PUBLIC_CONFIG;
-
 export const authService = {
   async getAuthConfig(): Promise<PublicAuthConfig> {
-    try {
-      const { data, error } = await insforge.auth.getPublicAuthConfig();
-      if (error || !data) {
-        return DEFAULT_PUBLIC_CONFIG;
-      }
-      const providers = Array.isArray(data.oAuthProviders)
-        ? data.oAuthProviders.filter(
-            (p): p is OAuthProvider => p === 'google' || p === 'github'
-          )
-        : DEFAULT_PUBLIC_CONFIG.oAuthProviders;
-
-      cachedPublicConfig = {
-        oAuthProviders: providers,
-        requireEmailVerification: Boolean(data.requireEmailVerification),
-        verifyEmailMethod: data.verifyEmailMethod === 'link' ? 'link' : 'code',
-        resetPasswordMethod: data.resetPasswordMethod === 'link' ? 'link' : 'code',
-        passwordMinLength:
-          typeof data.passwordMinLength === 'number' && data.passwordMinLength > 0
-            ? data.passwordMinLength
-            : 6,
-        requireNumber: Boolean(data.requireNumber),
-        requireLowercase: Boolean(data.requireLowercase),
-        requireUppercase: Boolean(data.requireUppercase),
-        requireSpecialChar: Boolean(data.requireSpecialChar),
-        disableSignup: Boolean(data.disableSignup),
-      };
-      return cachedPublicConfig;
-    } catch {
-      return DEFAULT_PUBLIC_CONFIG;
-    }
+    return DEFAULT_PUBLIC_CONFIG;
   },
 
   async signUp({ fullName, email, password }: SignUpInput): Promise<SignUpResult> {
     ensureOnline();
-    ensureSignUpAnonKeyConfigured();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
     const cleanName = fullName.trim();
-    const shouldIncludeRedirect = cachedPublicConfig.verifyEmailMethod === 'link';
 
-    const { data, error } = await insforge.auth.signUp({
+    const { data, error } = await client.auth.signUp({
       email: cleanEmail,
       password,
-      name: cleanName,
-      ...(shouldIncludeRedirect && typeof window !== 'undefined'
-        ? { redirectTo: window.location.origin }
-        : {}),
+      options: {
+        data: {
+          full_name: cleanName,
+          name: cleanName,
+          role: 'Member',
+        },
+        ...(typeof window !== 'undefined' ? { emailRedirectTo: window.location.origin } : {}),
+      },
     });
 
     if (error) {
-      throw mapInsForgeError(error, 'Unable to create your account right now. Please try again.');
+      throw mapSupabaseError(error, 'Unable to create your account right now. Please try again.');
     }
 
-    if (data?.requireEmailVerification) {
-      return {
-        status: 'verification-required',
-        email: data.user?.email ?? cleanEmail,
-        method: cachedPublicConfig.verifyEmailMethod,
-      };
+    // Supabase returns an empty identities array when email already exists (with confirmation enabled)
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      throw new AuthServiceError(
+        'email-already-exists',
+        'An account with this email is already registered. Try signing in instead.'
+      );
     }
 
-    if (data?.accessToken && data.user) {
+    if (data.session && data.user) {
       setSessionPersistencePreference(true);
       return {
         status: 'authenticated',
         user: toAuthUser(data.user),
+      };
+    }
+
+    if (data.user) {
+      return {
+        status: 'verification-required',
+        email: data.user.email ?? cleanEmail,
+        method: 'code',
       };
     }
 
@@ -395,23 +354,25 @@ export const authService = {
 
   async verifyEmail({ email, code }: VerifyEmailInput): Promise<AuthUser> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
     const cleanCode = code.trim();
 
-    const { data, error } = await insforge.auth.verifyEmail({
+    const { data, error } = await client.auth.verifyOtp({
       email: cleanEmail,
-      otp: cleanCode,
+      token: cleanCode,
+      type: 'signup',
     });
 
     if (error) {
-      throw mapInsForgeError(
+      throw mapSupabaseError(
         error,
         'Invalid or expired verification code. Please double-check and try again.'
       );
     }
 
-    if (!data?.user) {
+    if (!data.user) {
       throw new AuthServiceError(
         'invalid-code',
         'Verification could not be completed. Please try again.'
@@ -424,18 +385,18 @@ export const authService = {
 
   async resendVerificationCode(email: string): Promise<void> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
-    const shouldIncludeRedirect = cachedPublicConfig.verifyEmailMethod === 'link';
-    const { error } = await insforge.auth.resendVerificationEmail({
+    const { error } = await client.auth.resend({
+      type: 'signup',
       email: cleanEmail,
-      ...(shouldIncludeRedirect && typeof window !== 'undefined'
-        ? { redirectTo: window.location.origin }
-        : {}),
+      options:
+        typeof window !== 'undefined' ? { emailRedirectTo: window.location.origin } : undefined,
     });
 
     if (error) {
-      throw mapInsForgeError(
+      throw mapSupabaseError(
         error,
         'Unable to resend verification code right now. Please try again shortly.'
       );
@@ -444,21 +405,22 @@ export const authService = {
 
   async signIn({ email, password, rememberMe = true }: SignInInput): Promise<AuthUser> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
-    const { data, error } = await insforge.auth.signInWithPassword({
+    const { data, error } = await client.auth.signInWithPassword({
       email: cleanEmail,
       password,
     });
 
     if (error) {
-      throw mapInsForgeError(
+      throw mapSupabaseError(
         error,
         'Incorrect email or password. Please check your credentials and try again.'
       );
     }
 
-    if (!data?.user || !data.accessToken) {
+    if (!data.user || !data.session) {
       throw new AuthServiceError(
         'wrong-credentials',
         'Unable to start a session. Please try again.'
@@ -471,6 +433,7 @@ export const authService = {
 
   async signInWithOAuth(provider: OAuthProvider): Promise<void> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     if (typeof window !== 'undefined' && window.self !== window.top) {
       throw new AuthServiceError(
@@ -483,12 +446,15 @@ export const authService = {
     const redirectTo =
       typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 
-    const { error } = await insforge.auth.signInWithOAuth(provider, {
-      redirectTo,
+    const { error } = await client.auth.signInWithOAuth({
+      provider,
+      options: {
+        redirectTo,
+      },
     });
 
     if (error) {
-      throw mapInsForgeError(
+      throw mapSupabaseError(
         error,
         `Unable to continue with ${provider === 'google' ? 'Google' : 'GitHub'} right now.`
       );
@@ -497,22 +463,19 @@ export const authService = {
 
   async requestPasswordReset(email: string): Promise<void> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       throw new AuthServiceError('validation-error', 'Please enter a valid email address.');
     }
 
-    const shouldIncludeRedirect = cachedPublicConfig.resetPasswordMethod === 'link';
-    const { error } = await insforge.auth.sendResetPasswordEmail({
-      email: cleanEmail,
-      ...(shouldIncludeRedirect && typeof window !== 'undefined'
-        ? { redirectTo: window.location.origin }
-        : {}),
+    const { error } = await client.auth.resetPasswordForEmail(cleanEmail, {
+      ...(typeof window !== 'undefined' ? { redirectTo: window.location.origin } : {}),
     });
 
     if (error) {
-      throw mapInsForgeError(
+      throw mapSupabaseError(
         error,
         'Unable to send password reset code right now. Please try again.'
       );
@@ -525,31 +488,31 @@ export const authService = {
     newPassword,
   }: ConfirmPasswordResetInput): Promise<void> {
     ensureOnline();
+    const client = getSupabaseClient();
 
     const cleanEmail = normalizeEmail(email);
     const cleanCode = code.trim();
 
-    const { data: tokenData, error: exchangeError } =
-      await insforge.auth.exchangeResetPasswordToken({
-        email: cleanEmail,
-        code: cleanCode,
-      });
+    const { error: verifyError } = await client.auth.verifyOtp({
+      email: cleanEmail,
+      token: cleanCode,
+      type: 'recovery',
+    });
 
-    if (exchangeError || !tokenData?.token) {
-      throw mapInsForgeError(
-        exchangeError,
+    if (verifyError) {
+      throw mapSupabaseError(
+        verifyError,
         'Invalid or expired reset code. Please verify the 6-digit code from your email.'
       );
     }
 
-    const { error: resetError } = await insforge.auth.resetPassword({
-      newPassword,
-      otp: tokenData.token,
+    const { error: updateError } = await client.auth.updateUser({
+      password: newPassword,
     });
 
-    if (resetError) {
-      throw mapInsForgeError(
-        resetError,
+    if (updateError) {
+      throw mapSupabaseError(
+        updateError,
         'Unable to update your password. Please request a new reset code.'
       );
     }
@@ -557,23 +520,25 @@ export const authService = {
 
   async signOut(): Promise<void> {
     clearSessionPersistencePreference();
+    if (!supabase) return;
     try {
-      await insforge.auth.signOut();
+      await supabase.auth.signOut();
     } catch {
       // Ignore network errors when clearing local session
     }
   },
 
   async getCurrentUser(): Promise<AuthUser | null> {
+    if (!supabase) return null;
     try {
       if (shouldInvalidateEphemeralSession()) {
         clearSessionPersistencePreference();
-        await insforge.auth.signOut().catch(() => undefined);
+        await supabase.auth.signOut().catch(() => undefined);
         return null;
       }
 
-      const { data } = await insforge.auth.getCurrentUser();
-      if (!data?.user) {
+      const { data, error } = await supabase.auth.getUser();
+      if (error || !data.user) {
         return null;
       }
 
@@ -589,5 +554,21 @@ export const authService = {
     } catch {
       return null;
     }
+  },
+
+  onAuthStateChange(callback: (user: AuthUser | null) => void): () => void {
+    if (!supabase) return () => undefined;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        callback(toAuthUser(session.user));
+      } else {
+        callback(null);
+      }
+    });
+    return () => {
+      subscription.unsubscribe();
+    };
   },
 };

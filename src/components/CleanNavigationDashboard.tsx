@@ -37,6 +37,7 @@ import {
 } from '../types/simulator';
 import {
   computeDistanceFieldFromOrigin,
+  findWallFreePath,
   lookupWalkableDistance,
   rssiToDistance,
   runAStarBetweenCoordinates,
@@ -604,15 +605,30 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
     coords: { x: number; y: number };
     isPeer: boolean;
   } | null>(null);
+  const showDemoBotsRef = useRef<boolean>(showDemoBots);
   const simRuntimeRef = useRef<{
     strideAccumMeters: number;
     dwellTicks: number;
     routeCycleIndex: number;
+    routeTargetId: string | null;
+    routeGoalX: number;
+    routeGoalY: number;
+    routeCoords: Array<{ x: number; y: number }>;
+    segIndex: number;
   }>({
     strideAccumMeters: 0,
     dwellTicks: 0,
     routeCycleIndex: 0,
+    routeTargetId: null,
+    routeGoalX: 0,
+    routeGoalY: 0,
+    routeCoords: [],
+    segIndex: 0,
   });
+
+  useEffect(() => {
+    showDemoBotsRef.current = showDemoBots;
+  }, [showDemoBots]);
 
   useEffect(() => {
     userPoseRef.current = userPose;
@@ -658,7 +674,7 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
     });
   }, [currentUser.avatarUrl, liveUsers, peers]);
 
-  // Connect & sync Live Multi-User Presence over InsForge Realtime channel 'live-indoor-users'
+  // Connect & sync Live Multi-User Presence over Supabase Realtime channel 'live-indoor-users'
   useEffect(() => {
     if (!presenceProfile) return;
 
@@ -1036,7 +1052,12 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
 
   const activeRoute = useMemo(() => {
     if (!activeTarget) return null;
-    if (motionSensorsActive && lockedRoute && lockedRoute.targetId === activeTarget.id) {
+    if (
+      !isSimulating &&
+      motionSensorsActive &&
+      lockedRoute &&
+      lockedRoute.targetId === activeTarget.id
+    ) {
       return {
         pathCoordinates: lockedRoute.pathCoordinates,
         totalDistance: lockedRoute.totalDistance,
@@ -1049,7 +1070,7 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
       { x: userPose.x, y: userPose.y },
       activeTarget.coords
     );
-  }, [motionSensorsActive, lockedRoute, userPose.x, userPose.y, activeTarget, nodes, edges]);
+  }, [isSimulating, motionSensorsActive, lockedRoute, userPose.x, userPose.y, activeTarget, nodes, edges]);
 
   const liveDirectDistance = useMemo(() => {
     if (!activeTarget) return 0;
@@ -1059,6 +1080,7 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
   const remainingDistanceMeters = useMemo(() => {
     if (!activeTarget) return 0;
     if (
+      !isSimulating &&
       motionSensorsActive &&
       lockedRoute &&
       lockedRoute.targetId === activeTarget.id &&
@@ -1074,6 +1096,7 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
     }
     return liveDirectDistance;
   }, [
+    isSimulating,
     activeTarget,
     motionSensorsActive,
     lockedRoute,
@@ -1138,23 +1161,63 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
     activeTargetRef.current = activeTarget;
   }, [activeTarget]);
 
-  const toggleLiveSimulation = useCallback(() => {
-    setIsSimulating((prev) => {
-      const next = !prev;
-      if (next) {
-        setBleSuggestionDismissed(true);
-        simRuntimeRef.current.dwellTicks = 0;
-        simRuntimeRef.current.strideAccumMeters = 0;
-        if (!targetPeerId && !targetRoomId) {
-          setTargetPeerId('peer_hassaan');
-        }
-      } else {
-        setRawTrilatPose(null);
-        setKalmanTrilatPose(null);
+  const pickNextSimTarget = useCallback((advance = false) => {
+    const canUsePeers = showDemoBotsRef.current;
+    const len = SIMULATION_TARGETS.length;
+    const startOffset = advance ? 1 : 0;
+    for (let i = 0; i < len; i++) {
+      const idx = (simRuntimeRef.current.routeCycleIndex + startOffset + i) % len;
+      const cand = SIMULATION_TARGETS[idx];
+      if (cand.kind === 'room' || canUsePeers) {
+        simRuntimeRef.current.routeCycleIndex = idx;
+        return cand;
       }
-      return next;
-    });
-  }, [targetPeerId, targetRoomId]);
+    }
+    return { kind: 'room' as const, id: 'room_101' };
+  }, []);
+
+  const applySimTarget = useCallback((pick: { kind: 'peer' | 'room'; id: string }) => {
+    simRuntimeRef.current.routeTargetId = null;
+    simRuntimeRef.current.routeCoords = [];
+    simRuntimeRef.current.segIndex = 0;
+    setTargetLiveUserId(null);
+    if (pick.kind === 'peer') {
+      setTargetPeerId(pick.id);
+      setTargetRoomId(null);
+    } else {
+      setTargetRoomId(pick.id);
+      setTargetPeerId(null);
+    }
+  }, []);
+
+  const toggleLiveSimulation = useCallback(() => {
+    if (!isSimulating) {
+      setBleSuggestionDismissed(true);
+      simRuntimeRef.current.dwellTicks = 0;
+      simRuntimeRef.current.strideAccumMeters = 0;
+      simRuntimeRef.current.routeTargetId = null;
+      simRuntimeRef.current.routeCoords = [];
+      simRuntimeRef.current.segIndex = 0;
+
+      const curTarget = activeTargetRef.current;
+      const curPose = userPoseRef.current;
+      const isAlreadyAtTarget =
+        curTarget &&
+        Math.hypot(curTarget.coords.x - curPose.x, curTarget.coords.y - curPose.y) < 1.25;
+
+      if (!curTarget || isAlreadyAtTarget) {
+        applySimTarget(pickNextSimTarget(Boolean(isAlreadyAtTarget)));
+      }
+      setIsSimulating(true);
+    } else {
+      simRuntimeRef.current.routeTargetId = null;
+      simRuntimeRef.current.routeCoords = [];
+      simRuntimeRef.current.segIndex = 0;
+      setRawTrilatPose(null);
+      setKalmanTrilatPose(null);
+      setIsSimulating(false);
+    }
+  }, [isSimulating, applySimTarget, pickNextSimTarget]);
 
   const hydrateBleDeviceInfo = useCallback(async (device: WebBluetoothDeviceLike) => {
     if (bleAdvCleanupRef.current) {
@@ -1456,86 +1519,120 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
   }, []);
 
   // Evaluator Live Simulation Mode loop:
-  // Walks along the active A* route, updates PDR steps/heading, synthesizes noisy RSSI across 4 BLE beacons,
-  // runs 1D Kalman filtering + 2D trilateration to compare raw jitter vs smoothed position.
+  // Walks smoothly along a dedicated wall-free A* polyline (independent of motion sensor route locks),
+  // updates PDR steps/heading, synthesizes noisy RSSI across 4 BLE beacons, and runs 1D Kalman + trilateration.
   useEffect(() => {
     if (!isSimulating) return;
 
     const runSimTick = () => {
       const curPose = userPoseRef.current;
+      const rt = simRuntimeRef.current;
       let nextX = curPose.x;
       let nextY = curPose.y;
       let nextHeading = curPose.heading;
       let addedSteps = 0;
       let addedMeters = 0;
 
-      const route = activeRouteRef.current;
       const target = activeTargetRef.current;
 
       if (!target) {
-        const pick = SIMULATION_TARGETS[simRuntimeRef.current.routeCycleIndex % SIMULATION_TARGETS.length];
-        if (pick.kind === 'peer') {
-          setTargetPeerId(pick.id);
-          setTargetRoomId(null);
-        } else {
-          setTargetRoomId(pick.id);
-          setTargetPeerId(null);
-        }
-      } else if (route && route.pathCoordinates.length >= 2) {
+        applySimTarget(pickNextSimTarget(false));
+      } else {
         const distToGoal = Math.hypot(target.coords.x - curPose.x, target.coords.y - curPose.y);
         if (distToGoal < 1.1) {
-          if (!motionSensorsActiveRef.current) {
-            simRuntimeRef.current.dwellTicks += 1;
-            if (simRuntimeRef.current.dwellTicks >= 4) {
-              simRuntimeRef.current.dwellTicks = 0;
-              simRuntimeRef.current.routeCycleIndex =
-                (simRuntimeRef.current.routeCycleIndex + 1) % SIMULATION_TARGETS.length;
-              const nextPick = SIMULATION_TARGETS[simRuntimeRef.current.routeCycleIndex];
-              if (nextPick.kind === 'peer') {
-                setTargetPeerId(nextPick.id);
-                setTargetRoomId(null);
-              } else {
-                setTargetRoomId(nextPick.id);
-                setTargetPeerId(null);
-              }
-            }
+          rt.dwellTicks += 1;
+          if (rt.dwellTicks >= 4) {
+            rt.dwellTicks = 0;
+            applySimTarget(pickNextSimTarget(true));
           }
         } else {
-          simRuntimeRef.current.dwellTicks = 0;
-          const coords = route.pathCoordinates;
-          let wp = coords[coords.length - 1];
-          for (let i = 1; i < coords.length; i++) {
-            if (Math.hypot(coords[i].x - curPose.x, coords[i].y - curPose.y) > 0.18) {
-              wp = coords[i];
-              break;
+          rt.dwellTicks = 0;
+          const goalShifted =
+            Math.hypot(target.coords.x - rt.routeGoalX, target.coords.y - rt.routeGoalY) > 0.75;
+          const needsRebuild =
+            rt.routeTargetId !== target.id ||
+            rt.routeCoords.length < 2 ||
+            rt.segIndex >= rt.routeCoords.length - 1 ||
+            goalShifted;
+
+          if (needsRebuild) {
+            const solved =
+              findWallFreePath({ x: curPose.x, y: curPose.y }, target.coords) ||
+              activeRouteRef.current;
+            if (solved && solved.pathCoordinates.length >= 2) {
+              rt.routeTargetId = target.id;
+              rt.routeGoalX = target.coords.x;
+              rt.routeGoalY = target.coords.y;
+              rt.routeCoords = solved.pathCoordinates;
+              rt.segIndex = 0;
             }
           }
 
-          const dx = wp.x - curPose.x;
-          const dy = wp.y - curPose.y;
-          const segDist = Math.hypot(dx, dy);
-          if (segDist > 0.02) {
-            const moveStep = Math.min(0.44, segDist);
-            const resolved = resolveWallCollision(
-              curPose.x,
-              curPose.y,
-              (dx / segDist) * moveStep,
-              (dy / segDist) * moveStep
-            );
-            const moved = Math.hypot(resolved.x - curPose.x, resolved.y - curPose.y);
-            if (moved > 0.01) {
-              nextX = resolved.x;
-              nextY = resolved.y;
-              addedMeters = moved;
-              simRuntimeRef.current.strideAccumMeters += moved;
-              while (simRuntimeRef.current.strideAccumMeters >= 0.68) {
-                addedSteps += 1;
-                simRuntimeRef.current.strideAccumMeters -= 0.68;
+          if (rt.routeCoords.length >= 2) {
+            let moveBudget = 0.34; // ~1.5 m/s natural indoor walking speed at 220ms tick
+            let cx = curPose.x;
+            let cy = curPose.y;
+            let lastDx = 0;
+            let lastDy = 0;
+
+            while (moveBudget > 0.005 && rt.segIndex < rt.routeCoords.length - 1) {
+              const nextWp = rt.routeCoords[rt.segIndex + 1];
+              const dx = nextWp.x - cx;
+              const dy = nextWp.y - cy;
+              const segRemaining = Math.hypot(dx, dy);
+
+              if (segRemaining < 0.06) {
+                cx = nextWp.x;
+                cy = nextWp.y;
+                rt.segIndex += 1;
+                continue;
+              }
+
+              const step = Math.min(moveBudget, segRemaining);
+              const vx = (dx / segRemaining) * step;
+              const vy = (dy / segRemaining) * step;
+              lastDx = dx;
+              lastDy = dy;
+
+              const resolved = resolveWallCollision(cx, cy, vx, vy);
+              const moved = Math.hypot(resolved.x - cx, resolved.y - cy);
+              if (moved >= 0.04) {
+                cx = resolved.x;
+                cy = resolved.y;
+                moveBudget -= moved;
+              } else {
+                // Follow verified wall-free A* waypoint cleanly so door jambs never freeze simulation
+                cx = cx + vx;
+                cy = cy + vy;
+                moveBudget -= step;
+              }
+
+              if (Math.hypot(nextWp.x - cx, nextWp.y - cy) < 0.14) {
+                rt.segIndex += 1;
               }
             }
-            const angleDeg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI + 90 + 360) % 360);
-            nextHeading = angleDeg;
-            headingRef.current = angleDeg;
+
+            const totalMoved = Math.hypot(cx - curPose.x, cy - curPose.y);
+            if (totalMoved > 0.01) {
+              nextX = Number(cx.toFixed(2));
+              nextY = Number(cy.toFixed(2));
+              addedMeters = totalMoved;
+              rt.strideAccumMeters += totalMoved;
+              while (rt.strideAccumMeters >= 0.68) {
+                addedSteps += 1;
+                rt.strideAccumMeters -= 0.68;
+              }
+            } else {
+              // Force path refresh on next tick if unexpected blockage occurred
+              rt.routeTargetId = null;
+            }
+
+            if (Math.hypot(lastDx, lastDy) > 0.001) {
+              const angleDeg = Math.round(((Math.atan2(lastDy, lastDx) * 180) / Math.PI + 90 + 360) % 360);
+              nextHeading = angleDeg;
+              headingRef.current = angleDeg;
+              needsCanvasPaintRef.current = true;
+            }
           }
         }
       }
@@ -1551,6 +1648,7 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
           accuracy: 0.75,
         };
         userPoseRef.current = nextPose;
+        needsCanvasPaintRef.current = true;
         setUserPose(nextPose);
       }
 
@@ -1607,9 +1705,9 @@ export const CleanNavigationDashboard: React.FC<CleanNavigationDashboardProps> =
     };
 
     runSimTick();
-    const timer = window.setInterval(runSimTick, 380);
+    const timer = window.setInterval(runSimTick, 220);
     return () => window.clearInterval(timer);
-  }, [isSimulating]);
+  }, [isSimulating, applySimTarget, pickNextSimTarget]);
 
   // Demo bots ambient idle motion (paused automatically when demo bots are hidden)
   useEffect(() => {

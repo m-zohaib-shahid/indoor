@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
-    "@insforge/sdk": "^1.5.2",
+    "@supabase/supabase-js": "^2.120.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/jszip": "^3.4.0",
     "@vitejs/plugin-react": "^6.1.1",
@@ -26,7 +26,6 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
-    "@insforge/cli": "^0.2.8",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",

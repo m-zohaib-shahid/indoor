@@ -4,7 +4,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { AuthScreen } from './components/AuthScreen';
 import { CleanNavigationDashboard } from './components/CleanNavigationDashboard';
 import { authService, AuthUser } from './services/authService';
-import { initialOAuthCallbackError } from './lib/insforge';
+import { initialOAuthCallbackError } from './lib/supabase';
 
 type AppScreen = 'splash' | 'auth' | 'dashboard';
 
@@ -57,8 +57,20 @@ export default function App() {
   const sessionCheckRef = useRef<Promise<AuthUser | null> | null>(null);
 
   useEffect(() => {
-    // Resolve real InsForge session (and any OAuth PKCE callback) in parallel with SplashScreen
+    // Resolve real Supabase session (and any OAuth PKCE callback) in parallel with SplashScreen
     sessionCheckRef.current = authService.getCurrentUser();
+    const unsubscribe = authService.onAuthStateChange((user) => {
+      if (user) {
+        setCurrentUser(user);
+        setAuthBannerError(null);
+      } else {
+        setCurrentUser((prev) => {
+          if (prev) setScreen('auth');
+          return null;
+        });
+      }
+    });
+    return unsubscribe;
   }, []);
 
   const handleSplashComplete = useCallback(async () => {

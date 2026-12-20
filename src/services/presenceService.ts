@@ -1,5 +1,5 @@
-import type { SocketMessage } from '@insforge/sdk';
-import { insforge } from '../lib/insforge';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { supabase } from '../lib/supabase';
 import type { LivePresenceUser, PresenceDeviceType } from '../types/simulator';
 
 export const LIVE_USERS_CHANNEL = 'live-indoor-users';
@@ -90,7 +90,7 @@ export function pickAvatarColor(seed: string): string {
   return PRESENCE_AVATAR_COLORS[hash % PRESENCE_AVATAR_COLORS.length];
 }
 
-interface PresenceStateMessage extends SocketMessage {
+interface PresenceStatePayload {
   id?: string;
   presenceId?: string;
   name?: string;
@@ -102,14 +102,8 @@ interface PresenceStateMessage extends SocketMessage {
   lastSeen?: number;
 }
 
-interface PresenceLeavePayload extends SocketMessage {
+interface PresenceLeavePayload {
   id?: string;
-}
-
-interface JoinLeaveSystemMessage extends SocketMessage {
-  member?: {
-    presenceId?: string;
-  };
 }
 
 export type PresenceConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -125,8 +119,10 @@ export class LiveFloorPresenceClient {
   private onUsersChange: (users: LivePresenceUser[]) => void;
   private onStatusChange?: (status: PresenceConnectionStatus) => void;
 
+  private channel: RealtimeChannel | null = null;
   private remoteUsers = new Map<string, LivePresenceUser>();
   private isJoined = false;
+  private isSubscribed = false;
   private lastPublishAt = 0;
   private trailingTimer: number | null = null;
   private heartbeatTimer: number | null = null;
@@ -134,12 +130,6 @@ export class LiveFloorPresenceClient {
   private emitBatchTimer: number | null = null;
   private lastEmitAt = 0;
 
-  private handleUserStateBound: (msg: PresenceStateMessage) => void;
-  private handleUserLeaveBound: (msg: PresenceLeavePayload) => void;
-  private handlePresenceJoinBound: (msg: JoinLeaveSystemMessage) => void;
-  private handlePresenceLeaveBound: (msg: JoinLeaveSystemMessage) => void;
-  private handlePresenceSyncBound: () => void;
-  private handleDisconnectBound: () => void;
   private handleBeforeUnloadBound: () => void;
 
   constructor(options: PresenceClientOptions) {
@@ -147,20 +137,14 @@ export class LiveFloorPresenceClient {
     this.onUsersChange = options.onUsersChange;
     this.onStatusChange = options.onStatusChange;
 
-    this.handleUserStateBound = (msg) => this.onUserStateMessage(msg);
-    this.handleUserLeaveBound = (msg) => this.onUserLeaveMessage(msg);
-    this.handlePresenceJoinBound = () => this.onPresenceJoinEvent();
-    this.handlePresenceLeaveBound = (msg) => this.onPresenceLeaveEvent(msg);
-    this.handlePresenceSyncBound = () => {
-      void this.publishCurrentState(true);
-    };
-    this.handleDisconnectBound = () => {
-      this.onStatusChange?.('connecting');
-    };
     this.handleBeforeUnloadBound = () => {
-      if (this.isJoined && insforge.realtime.isConnected) {
-        void insforge.realtime
-          .publish(LIVE_USERS_CHANNEL, 'user:leave', { id: this.localUser.id })
+      if (this.isJoined && this.isSubscribed && this.channel) {
+        void this.channel
+          .send({
+            type: 'broadcast',
+            event: 'user:leave',
+            payload: { id: this.localUser.id },
+          })
           .catch(() => undefined);
       }
     };
@@ -168,31 +152,104 @@ export class LiveFloorPresenceClient {
 
   async start(): Promise<void> {
     if (this.isJoined) return;
+    if (!supabase) {
+      this.onStatusChange?.('disconnected');
+      return;
+    }
+
     this.isJoined = true;
     this.onStatusChange?.('connecting');
 
-    insforge.realtime.on<PresenceStateMessage>('user:state', this.handleUserStateBound);
-    insforge.realtime.on<PresenceLeavePayload>('user:leave', this.handleUserLeaveBound);
-    insforge.realtime.on<JoinLeaveSystemMessage>('presence:join', this.handlePresenceJoinBound);
-    insforge.realtime.on<JoinLeaveSystemMessage>('presence:leave', this.handlePresenceLeaveBound);
-    insforge.realtime.on('presence:sync', this.handlePresenceSyncBound);
-    insforge.realtime.on('disconnect', this.handleDisconnectBound);
     if (typeof window !== 'undefined') {
       window.addEventListener('beforeunload', this.handleBeforeUnloadBound);
     }
 
     try {
-      await insforge.realtime.connect();
-      const sub = await insforge.realtime.subscribe(LIVE_USERS_CHANNEL);
-      if (!this.isJoined) return;
+      const channel = supabase.channel(LIVE_USERS_CHANNEL, {
+        config: {
+          broadcast: { self: false },
+          presence: { key: this.localUser.id },
+        },
+      });
 
-      if (!sub.ok) {
-        this.onStatusChange?.('error');
-        return;
-      }
+      this.channel = channel;
 
-      this.onStatusChange?.('connected');
-      await this.publishCurrentState(true);
+      channel
+        .on('broadcast', { event: 'user:state' }, ({ payload }) => {
+          this.onUserStateMessage(payload as PresenceStatePayload);
+        })
+        .on('broadcast', { event: 'user:leave' }, ({ payload }) => {
+          this.onUserLeaveMessage(payload as PresenceLeavePayload);
+        })
+        .on('presence', { event: 'sync' }, () => {
+          if (!this.isJoined) return;
+          const state = channel.presenceState<PresenceStatePayload>();
+          let changed = false;
+          Object.entries(state).forEach(([presenceKey, metas]) => {
+            if (!Array.isArray(metas) || metas.length === 0) return;
+            const latest = metas[metas.length - 1];
+            const id = typeof latest?.id === 'string' ? latest.id : presenceKey;
+            if (id === this.localUser.id) return;
+            if (this.upsertRemotePayload({ ...latest, id })) {
+              changed = true;
+            }
+          });
+          if (changed) {
+            this.scheduleEmitUsers();
+          }
+        })
+        .on('presence', { event: 'join' }, ({ newPresences }) => {
+          if (!this.isJoined) return;
+          const hasOther = newPresences.some((p) => p.presence_ref && p.key !== this.localUser.id);
+          if (hasOther) {
+            window.setTimeout(() => {
+              void this.publishCurrentState(true);
+            }, 100);
+          }
+        })
+        .on('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+          if (!this.isJoined) return;
+          let changed = false;
+          if (key && this.remoteUsers.delete(key)) {
+            changed = true;
+          }
+          leftPresences.forEach((p) => {
+            const pId = (p as unknown as { id?: string }).id;
+            if (pId && this.remoteUsers.delete(pId)) {
+              changed = true;
+            }
+          });
+          if (changed) {
+            this.scheduleEmitUsers(true);
+          }
+        });
+
+      channel.subscribe((status) => {
+        if (!this.isJoined) return;
+        if (status === 'SUBSCRIBED') {
+          this.isSubscribed = true;
+          this.onStatusChange?.('connected');
+          void this.publishCurrentState(true);
+          void channel
+            .track({
+              id: this.localUser.id,
+              name: this.localUser.name,
+              color: this.localUser.color,
+              avatarUrl: this.localUser.avatarUrl,
+              x: Number(this.localUser.x.toFixed(2)),
+              y: Number(this.localUser.y.toFixed(2)),
+              device: this.localUser.device,
+              lastSeen: Date.now(),
+            })
+            .catch(() => undefined);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          this.isSubscribed = false;
+          this.onStatusChange?.('error');
+        } else if (status === 'CLOSED') {
+          this.isSubscribed = false;
+          this.onStatusChange?.('connecting');
+        }
+      });
 
       this.heartbeatTimer = window.setInterval(() => {
         void this.publishCurrentState(true);
@@ -244,19 +301,26 @@ export class LiveFloorPresenceClient {
       window.removeEventListener('beforeunload', this.handleBeforeUnloadBound);
     }
 
-    if (insforge.realtime.isConnected) {
-      await insforge.realtime
-        .publish(LIVE_USERS_CHANNEL, 'user:leave', { id: this.localUser.id })
-        .catch(() => undefined);
-    }
+    const activeChannel = this.channel;
+    this.channel = null;
+    const wasSubscribed = this.isSubscribed;
+    this.isSubscribed = false;
 
-    insforge.realtime.off('user:state', this.handleUserStateBound);
-    insforge.realtime.off('user:leave', this.handleUserLeaveBound);
-    insforge.realtime.off('presence:join', this.handlePresenceJoinBound);
-    insforge.realtime.off('presence:leave', this.handlePresenceLeaveBound);
-    insforge.realtime.off('presence:sync', this.handlePresenceSyncBound);
-    insforge.realtime.off('disconnect', this.handleDisconnectBound);
-    insforge.realtime.unsubscribe(LIVE_USERS_CHANNEL);
+    if (activeChannel) {
+      if (wasSubscribed) {
+        await activeChannel
+          .send({
+            type: 'broadcast',
+            event: 'user:leave',
+            payload: { id: this.localUser.id },
+          })
+          .catch(() => undefined);
+        await activeChannel.untrack().catch(() => undefined);
+      }
+      if (supabase) {
+        await supabase.removeChannel(activeChannel).catch(() => undefined);
+      }
+    }
 
     this.remoteUsers.clear();
     this.onUsersChange([]);
@@ -283,36 +347,37 @@ export class LiveFloorPresenceClient {
   }
 
   private async publishCurrentState(force: boolean): Promise<void> {
-    if (!this.isJoined || !insforge.realtime.isConnected) return;
+    if (!this.isJoined || !this.isSubscribed || !this.channel) return;
     if (!force && Date.now() - this.lastPublishAt < THROTTLE_MS - 15) return;
 
     this.lastPublishAt = Date.now();
     const payload: LivePresenceUser = {
       ...this.localUser,
-      presenceId: insforge.realtime.socketId ?? this.localUser.id,
+      presenceId: this.localUser.id,
       x: Number(this.localUser.x.toFixed(2)),
       y: Number(this.localUser.y.toFixed(2)),
       lastSeen: Date.now(),
     };
 
     try {
-      await insforge.realtime.publish(LIVE_USERS_CHANNEL, 'user:state', payload);
+      await this.channel.send({
+        type: 'broadcast',
+        event: 'user:state',
+        payload,
+      });
     } catch {
-      // Transient reconnects will re-sync on presence:sync / next heartbeat
+      // Transient reconnects will re-sync on next heartbeat
     }
   }
 
-  private onUserStateMessage(msg: PresenceStateMessage): void {
-    if (!msg || typeof msg.id !== 'string' || msg.id === this.localUser.id) return;
-    if (typeof msg.x !== 'number' || typeof msg.y !== 'number') return;
+  private upsertRemotePayload(msg: PresenceStatePayload): boolean {
+    if (!msg || typeof msg.id !== 'string' || msg.id === this.localUser.id) return false;
+    if (typeof msg.x !== 'number' || typeof msg.y !== 'number') return false;
 
     const existing = this.remoteUsers.get(msg.id);
-    const metaSender = typeof msg.meta?.senderId === 'string' ? msg.meta.senderId : undefined;
-    const resolvedPresenceId = msg.presenceId ?? metaSender ?? existing?.presenceId;
-    const updated: LivePresenceUser & { authPresenceId?: string } = {
+    const updated: LivePresenceUser = {
       id: msg.id,
-      presenceId: resolvedPresenceId,
-      authPresenceId: metaSender ?? (existing as (LivePresenceUser & { authPresenceId?: string }) | undefined)?.authPresenceId,
+      presenceId: msg.presenceId ?? msg.id,
       name: typeof msg.name === 'string' && msg.name.trim() ? msg.name.trim() : 'Visitor',
       color: typeof msg.color === 'string' ? msg.color : '#10B981',
       avatarUrl:
@@ -335,7 +400,11 @@ export class LiveFloorPresenceClient {
       existing.device !== updated.device;
 
     this.remoteUsers.set(updated.id, updated);
-    if (hadMeaningfulChange) {
+    return hadMeaningfulChange;
+  }
+
+  private onUserStateMessage(msg: PresenceStatePayload): void {
+    if (this.upsertRemotePayload(msg)) {
       this.scheduleEmitUsers();
     }
   }
@@ -343,30 +412,6 @@ export class LiveFloorPresenceClient {
   private onUserLeaveMessage(msg: PresenceLeavePayload): void {
     if (!msg || typeof msg.id !== 'string') return;
     if (this.remoteUsers.delete(msg.id)) {
-      this.scheduleEmitUsers(true);
-    }
-  }
-
-  private onPresenceJoinEvent(): void {
-    if (!this.isJoined) return;
-    window.setTimeout(() => {
-      void this.publishCurrentState(true);
-    }, 100);
-  }
-
-  private onPresenceLeaveEvent(msg: JoinLeaveSystemMessage): void {
-    const leftPresenceId = msg?.member?.presenceId;
-    if (!leftPresenceId) return;
-
-    let changed = false;
-    for (const [id, user] of this.remoteUsers.entries()) {
-      const authId = (user as LivePresenceUser & { authPresenceId?: string }).authPresenceId;
-      if (user.presenceId === leftPresenceId || authId === leftPresenceId) {
-        this.remoteUsers.delete(id);
-        changed = true;
-      }
-    }
-    if (changed) {
       this.scheduleEmitUsers(true);
     }
   }
